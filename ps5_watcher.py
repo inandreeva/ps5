@@ -7,6 +7,9 @@ PS5 Stock Watcher для direct.playstation.com/de-de
 (или «Jetzt kaufen» / «Vorbestellen»). Если консоль появилась в продаже —
 отправляет уведомление в Telegram и/или на e-mail.
 
+Дополнительно проверяет список страниц www.playstation.com/de-de (PSCOM_PRODUCT_URLS)
+по полю schema.org availability (InStock / OutOfStock) в HTML страницы.
+
 Запуск:
     python ps5_watcher.py            # бесконечный цикл (интервал из CHECK_INTERVAL_MIN)
     python ps5_watcher.py --once     # одна проверка (для cron / GitHub Actions)
@@ -45,6 +48,27 @@ DEFAULT_PRODUCT_URLS = [
     f"{BASE}/de-de/buy-consoles/playstation5-digital-edition-console-825-gb",
     f"{BASE}/de-de/buy-consoles/playstation5-console-1-tb-two-dualsense-wireless-controllers-bundle",
 ]
+
+# Страницы на www.playstation.com (другой движок, не Direct). Наличие берётся
+# из schema.org JSON-LD в HTML, браузер не нужен — достаточно обычного HTTP-запроса.
+PDP = "https://www.playstation.com/api/pdp-redirect/?locale=de-de&id="
+PSCOM_PRODUCT_URLS = [
+    "https://www.playstation.com/de-de/ps5/ghost-of-yotei-limited-edition-bundle-black/product/ghost-of-yotei-limited-edition-bundle-gold/",
+    PDP + "PSD001-PSDE01840_63-PS5GRADEDCEC7XZE",
+    PDP + "PSD001-PSDE00233_59-PS5GRADEDCLIZSLE",
+    PDP + "PSD001-PSDE01929_59-PS5CONSOLETAPQ3E",
+    PDP + "PSD001-PSDE01835_51-PS5CONSOLEXQCDWE",
+    PDP + "PSD001-PSDE01929_59-PS5CONSOLEHB2OYE",
+    PDP + "PSD001-PSDE01929_59-PS5CONSOLEKOMN4E",
+    PDP + "PSD001-PSDE01929_59-PS5CONSOLETBMPGE",
+    PDP + "PSD001-PSDE01835_51-PS5PSPLUSSC2SDGE",
+    PDP + "PSD001-PSDE01835_51-PS5ASTROBO5LQOTE",
+    PDP + "PSD001-PSDE01835_51-PS5COD6BASNQZJTE",
+    PDP + "PSD001-PSDE01835_51-PS5FORTNIT3TFSFE",
+    PDP + "PSD001-PSDE01835_51-PS5CONSOLEDECL5E",
+]
+JSONLD_RE = re.compile(
+    r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S | re.I)
 
 BUY_PATTERN = re.compile(r"in den warenkorb|jetzt kaufen|vorbestellen", re.I)
 SOLD_OUT_PATTERN = re.compile(r"zurzeit nicht verfügbar|ausverkauft|nicht vorrätig", re.I)
@@ -219,6 +243,47 @@ def check_product(page, url: str) -> dict:
     return {"status": status, "title": title}
 
 
+def check_pscom_product(url: str) -> dict:
+    """Проверка страницы www.playstation.com по schema.org availability."""
+    r = requests.get(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "de-DE,de;q=0.9"},
+                     timeout=30, allow_redirects=True)
+    if "queue" in r.url.split("?")[0].split("/")[2]:
+        return {"status": "queue", "title": url, "url": r.url}
+    r.raise_for_status()
+    for block in JSONLD_RE.findall(r.text):
+        try:
+            data = json.loads(block)
+        except ValueError:
+            continue
+        for item in data if isinstance(data, list) else [data]:
+            if not isinstance(item, dict) or item.get("@type") != "Product":
+                continue
+            offers = item.get("offers") or {}
+            if isinstance(offers, list):
+                offers = offers[0] if offers else {}
+            avail = str(offers.get("availability", "")).rsplit("/", 1)[-1].lower()
+            if avail in ("instock", "preorder", "presale", "limitedavailability", "onlineonly"):
+                status = "in_stock"
+            elif avail in ("outofstock", "soldout", "discontinued", "backorder"):
+                status = "sold_out"
+            else:
+                status = "unknown"
+            title = " ".join(str(item.get("name") or url).split())
+            if offers.get("price"):
+                title += f" (€{offers['price']})"
+            return {"status": status, "title": title, "url": r.url}
+    return {"status": "unknown", "title": url, "url": r.url}
+
+
+def handle_result(state: dict, found: list, key: str, res: dict) -> None:
+    prev = state.get(key, {}).get("status")
+    log(f"  {res['status']:9} | {res['title']}")
+    if res["status"] in ("in_stock", "queue") and prev != res["status"]:
+        found.append((res, res.get("url", key)))
+    state[key] = {"status": res["status"], "title": res["title"],
+                  "checked": datetime.now().isoformat(timespec="seconds")}
+
+
 def run_check() -> None:
     state = load_state()
     found = []
@@ -235,14 +300,21 @@ def run_check() -> None:
             except Exception as e:
                 log(f"  ошибка на {url}: {e}")
                 continue
-            prev = state.get(url, {}).get("status")
-            log(f"  {res['status']:9} | {res['title']}")
-            if res["status"] in ("in_stock", "queue") and prev != res["status"]:
-                found.append((res, url))
-            state[url] = {"status": res["status"], "title": res["title"],
-                          "checked": datetime.now().isoformat(timespec="seconds")}
+            handle_result(state, found, url, res)
             page.wait_for_timeout(random.randint(1500, 4000))
         browser.close()
+
+    log(f"Проверяю {len(PSCOM_PRODUCT_URLS)} страниц www.playstation.com")
+    for url in PSCOM_PRODUCT_URLS:
+        try:
+            res = check_pscom_product(url)
+        except Exception as e:
+            log(f"  ошибка на {url}: {e}")
+            continue
+        if ONLY_KEYWORDS and not any(k in (url + res["title"]).lower() for k in ONLY_KEYWORDS):
+            continue
+        handle_result(state, found, url, res)
+        time.sleep(random.uniform(1, 2.5))
     save_state(state)
 
     if found:
@@ -250,7 +322,7 @@ def run_check() -> None:
         for res, url in found:
             label = "В ПРОДАЖЕ" if res["status"] == "in_stock" else "Открыта очередь (queue-it)"
             lines.append(f"• {res['title']} — {label}\n  {url}")
-        notify("🎮 PS5 доступна на PlayStation Direct!", "\n\n".join(lines))
+        notify("🎮 PS5 доступна на PlayStation!", "\n\n".join(lines))
 
 
 def main() -> None:
