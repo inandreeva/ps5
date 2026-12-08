@@ -8,7 +8,7 @@ PS5 Stock Watcher для direct.playstation.com/de-de
 отправляет уведомление в Telegram и/или на e-mail.
 
 Дополнительно проверяет список страниц www.playstation.com/de-de (PSCOM_PRODUCT_URLS)
-по полю schema.org availability (InStock / OutOfStock) в HTML страницы.
+по типу кнопки покупки в HTML страницы (UNAVAILABLE = нет в продаже).
 
 Запуск:
     python ps5_watcher.py            # бесконечный цикл (интервал из CHECK_INTERVAL_MIN)
@@ -50,7 +50,7 @@ DEFAULT_PRODUCT_URLS = [
 ]
 
 # Страницы на www.playstation.com (другой движок, не Direct). Наличие берётся
-# из schema.org JSON-LD в HTML, браузер не нужен — достаточно обычного HTTP-запроса.
+# из типа кнопки покупки в HTML, браузер не нужен — достаточно обычного HTTP-запроса.
 PDP = "https://www.playstation.com/api/pdp-redirect/?locale=de-de&id="
 PSCOM_PRODUCT_URLS = [
     "https://www.playstation.com/de-de/ps5/ghost-of-yotei-limited-edition-bundle-black/product/ghost-of-yotei-limited-edition-bundle-gold/",
@@ -67,8 +67,8 @@ PSCOM_PRODUCT_URLS = [
     PDP + "PSD001-PSDE01835_51-PS5FORTNIT3TFSFE",
     PDP + "PSD001-PSDE01835_51-PS5CONSOLEDECL5E",
 ]
-JSONLD_RE = re.compile(
-    r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S | re.I)
+# Типы кнопки покупки, означающие «купить нельзя»
+SOLD_OUT_CTAS = {"UNAVAILABLE", "OUT_OF_STOCK", "NOT_AVAILABLE", "COMING_SOON", "NOTIFY_ME"}
 
 BUY_PATTERN = re.compile(r"in den warenkorb|jetzt kaufen|vorbestellen", re.I)
 SOLD_OUT_PATTERN = re.compile(r"zurzeit nicht verfügbar|ausverkauft|nicht vorrätig", re.I)
@@ -252,35 +252,39 @@ def check_product(page, url: str) -> dict:
 
 
 def check_pscom_product(url: str) -> dict:
-    """Проверка страницы www.playstation.com по schema.org availability."""
+    """Проверка страницы www.playstation.com по типу кнопки покупки (GameCTA).
+
+    Поле schema.org availability на этих страницах ненадёжно (бывает InStock,
+    когда купить нельзя), поэтому смотрим, какую кнопку сайт реально рисует:
+    UNAVAILABLE = купить нельзя, любой другой тип (ADD_TO_CART, PREORDER, ...) = можно.
+    """
     r = requests.get(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "de-DE,de;q=0.9"},
                      timeout=30, allow_redirects=True)
     if "queue" in r.url.split("?")[0].split("/")[2]:
         return {"status": "queue", "title": url, "url": r.url}
     r.raise_for_status()
-    for block in JSONLD_RE.findall(r.text):
-        try:
-            data = json.loads(block)
-        except ValueError:
-            continue
-        for item in data if isinstance(data, list) else [data]:
-            if not isinstance(item, dict) or item.get("@type") != "Product":
-                continue
-            offers = item.get("offers") or {}
-            if isinstance(offers, list):
-                offers = offers[0] if offers else {}
-            avail = str(offers.get("availability", "")).rsplit("/", 1)[-1].lower()
-            if avail in ("instock", "preorder", "presale", "limitedavailability", "onlineonly"):
-                status = "in_stock"
-            elif avail in ("outofstock", "soldout", "discontinued", "backorder"):
-                status = "sold_out"
-            else:
-                status = "unknown"
-            title = " ".join(str(item.get("name") or url).split())
-            if offers.get("price"):
-                title += f" (€{offers['price']})"
-            return {"status": status, "title": title, "url": r.url}
-    return {"status": "unknown", "title": url, "url": r.url}
+    html = r.text.replace('\\"', '"')
+
+    title = url
+    m = re.search(r'<meta name="productName" content="([^"]+)"', html)
+    if m:
+        title = " ".join(m.group(1).split())
+    m = re.search(r'"offers":\{"@type":"Offer","price":"([\d.]+)"', html)
+    if m:
+        title += f" (€{m.group(1)})"
+
+    m = re.search(r'<meta name="productId" content="([^"]+)"', html)
+    pid = m.group(1) if m else ""
+    # На странице есть кнопки и соседних товаров — берём только кнопку этого товара
+    ctas = set(re.findall(r'GameCTA:([A-Z_]+):[A-Z_]+:' + re.escape(pid) + r'-', html)) if pid else set()
+    if not ctas:
+        status = "unknown"
+    elif ctas & SOLD_OUT_CTAS and not ctas - SOLD_OUT_CTAS:
+        status = "sold_out"
+    else:
+        status = "in_stock"
+        title += f" [{', '.join(sorted(ctas))}]"
+    return {"status": status, "title": title, "url": r.url}
 
 
 def handle_result(state: dict, found: list, key: str, res: dict) -> None:
