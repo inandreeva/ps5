@@ -1,0 +1,38 @@
+name: PS5 stock watcher
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # каждые ~10 минут (GitHub может запускать с задержкой)
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: ps5_state.json
+          key: ps5-state-${{ github.run_id }}
+          restore-keys: ps5-state-
+      - run: pip install -r requirements.txt && playwright install --with-deps chromium
+      - name: Check stock
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          ONLY_KEYWORDS: ${{ vars.ONLY_KEYWORDS }}
+        run: python ps5_watcher.py --once
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ps5_state.json
+          key: ps5-state-${{ github.run_id }}
