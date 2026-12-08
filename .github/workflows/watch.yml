@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/10 * * * *"   # каждые ~10 минут (GitHub может запускать с задержкой)
   workflow_dispatch:
+    inputs:
+      test:
+        description: "Только отправить тестовое уведомление"
+        type: boolean
+        default: false
 
 jobs:
   check:
@@ -29,7 +34,7 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           ONLY_KEYWORDS: ${{ vars.ONLY_KEYWORDS }}
-        run: python ps5_watcher.py --once
+        run: python ps5_watcher.py ${{ inputs.test && '--test' || '--once' }}
       - name: Save state
         if: always()
         uses: actions/cache/save@v4

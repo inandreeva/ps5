@@ -98,24 +98,28 @@ def log(msg: str) -> None:
 
 
 # ---------------------------------------------------------------- уведомления
-def send_telegram(text: str) -> None:
+def send_telegram(text: str) -> bool | None:
     if not (TG_TOKEN and TG_CHAT_ID):
-        return
+        return None
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
             json={"chat_id": TG_CHAT_ID, "text": text, "disable_web_page_preview": False},
             timeout=20,
         )
-        r.raise_for_status()
+        if not r.ok:
+            log(f"Telegram: ошибка {r.status_code} {r.text}")
+            return False
         log("Telegram: отправлено")
+        return True
     except Exception as e:
         log(f"Telegram: ошибка {e}")
+        return False
 
 
-def send_email(subject: str, text: str) -> None:
+def send_email(subject: str, text: str) -> bool | None:
     if not (SMTP_USER and SMTP_PASSWORD and EMAIL_TO):
-        return
+        return None
     try:
         msg = MIMEText(text, "plain", "utf-8")
         msg["Subject"] = subject
@@ -126,16 +130,20 @@ def send_email(subject: str, text: str) -> None:
             s.login(SMTP_USER, SMTP_PASSWORD)
             s.sendmail(SMTP_USER, [a.strip() for a in EMAIL_TO.split(",")], msg.as_string())
         log("E-mail: отправлено")
+        return True
     except Exception as e:
         log(f"E-mail: ошибка {e}")
+        return False
 
 
 def notify(subject: str, text: str) -> None:
     if not (TG_TOKEN and TG_CHAT_ID) and not (SMTP_USER and SMTP_PASSWORD and EMAIL_TO):
         log("ВНИМАНИЕ: не настроен ни Telegram, ни e-mail — уведомление только в консоль")
     log(f"УВЕДОМЛЕНИЕ: {subject}\n{text}")
-    send_telegram(f"{subject}\n\n{text}")
-    send_email(subject, text)
+    results = [send_telegram(f"{subject}\n\n{text}"), send_email(subject, text)]
+    if False in results:
+        # Пусть запуск в GitHub Actions станет красным, чтобы проблему было видно
+        raise SystemExit("Не удалось отправить уведомление — см. ошибку выше")
 
 
 # ---------------------------------------------------------------- состояние
@@ -279,7 +287,7 @@ def handle_result(state: dict, found: list, key: str, res: dict) -> None:
     prev = state.get(key, {}).get("status")
     log(f"  {res['status']:9} | {res['title']}")
     if res["status"] in ("in_stock", "queue") and prev != res["status"]:
-        found.append((res, res.get("url", key)))
+        found.append((res, res.get("url", key), key, prev))
     state[key] = {"status": res["status"], "title": res["title"],
                   "checked": datetime.now().isoformat(timespec="seconds")}
 
@@ -315,14 +323,20 @@ def run_check() -> None:
             continue
         handle_result(state, found, url, res)
         time.sleep(random.uniform(1, 2.5))
-    save_state(state)
-
     if found:
         lines = []
-        for res, url in found:
+        for res, url, _key, _prev in found:
             label = "В ПРОДАЖЕ" if res["status"] == "in_stock" else "Открыта очередь (queue-it)"
             lines.append(f"• {res['title']} — {label}\n  {url}")
-        notify("🎮 PS5 доступна на PlayStation!", "\n\n".join(lines))
+        try:
+            notify("🎮 PS5 доступна на PlayStation!", "\n\n".join(lines))
+        except SystemExit:
+            # Уведомление не ушло — откатываем статус, чтобы в следующий раз попробовать снова
+            for _res, _url, key, prev in found:
+                state[key]["status"] = prev
+            save_state(state)
+            raise
+    save_state(state)
 
 
 def main() -> None:
